@@ -1,0 +1,16 @@
+[workspace]
+members = ["future-chaos-macros"]
+resolver = "3"
+
+[package]
+name = "future-chaos"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+derive_builder = "0.20.2"
+futures-timer = "3.0.4"
+rand = "0.10.4"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt"] }
