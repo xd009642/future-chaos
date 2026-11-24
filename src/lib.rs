@@ -1,16 +1,16 @@
 use derive_builder::Builder;
+use rand::seq::IndexedMutRandom;
 use std::future::Future;
 use std::pin::Pin;
-use std::task::{ready, Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
-use rand::seq::IndexedMutRandom;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Strategy {
     /// Will iterate over the policies until one returns pending
     Combine,
     /// Select a random policy to run
-    SelectRandom
+    SelectRandom,
 }
 
 // Cancellation at different stages (drop the future at a random wake point) (this only makes sense
@@ -73,7 +73,7 @@ impl Policy for MergedPolicy {
                     }
                 }
                 Poll::Ready(())
-            },
+            }
             Strategy::SelectRandom => {
                 if let Some(policy) = self.policies.choose_mut(&mut rand::rng()) {
                     policy.before_poll(cx)
