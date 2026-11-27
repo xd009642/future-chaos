@@ -1,5 +1,5 @@
 [workspace]
-members = ["future-chaos-macros"]
+members = ["examples/chaos-server","future-chaos-macros"]
 resolver = "3"
 
 [package]
@@ -7,9 +7,15 @@ name = "future-chaos"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["attributes"]
+attributes = ["future-chaos-macros"]
+
 [dependencies]
 derive_builder = "0.20.2"
 futures-timer = "3.0.4"
+future-chaos-macros = { path = "future-chaos-macros", optional = true }
+pin-project-lite = "0.2.18"
 rand = "0.10.4"
 
 [dev-dependencies]

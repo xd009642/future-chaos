@@ -1,9 +1,40 @@
 use derive_builder::Builder;
+use pin_project_lite::pin_project;
 use rand::seq::IndexedMutRandom;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
+use std::ops::Range;
+
+#[cfg(feature = "attributes")]
+pub use future_chaos_macros::chaos;
+
+pub trait ChaosInstrument<P>: Sized {
+    fn chaos(self, policy: P) -> ChaosFuture<Self, P> {
+        ChaosFuture {
+            inner: Chaos::new(self, policy),
+        }
+    }
+}
+
+impl<T: Sized, P> ChaosInstrument<P> for T {}
+
+pin_project! {
+    #[must_use = "futures do nothing unless you `.await` or poll them"]
+    pub struct ChaosFuture<T, P> {
+        #[pin]
+        inner: Chaos<T, P>,
+    }
+}
+
+impl<T: Future, P: Policy + Unpin> Future for ChaosFuture<T, P> {
+    type Output = T::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.project().inner.poll(cx)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Strategy {
@@ -29,15 +60,19 @@ pub trait Policy {
     fn before_poll(&mut self, cx: &mut Context<'_>) -> Poll<()>;
 }
 
-pub struct Chaos<Fut, Policy> {
-    inner: Pin<Box<Fut>>,
-    policy: Policy,
+pin_project! {
+    pub struct Chaos<Fut, Policy> {
+        #[pin]
+        inner: Fut,
+        policy: Policy,
+    }
 }
 
 impl<F, P> Chaos<F, P> {
+    #[must_use = "futures do nothing unless you `.await` or poll them"]
     pub fn new(future: F, policy: P) -> Self {
         Self {
-            inner: Box::pin(future),
+            inner: future,
             policy,
         }
     }
@@ -47,11 +82,11 @@ impl<F: Future, P: Policy + Unpin> Future for Chaos<F, P> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
+        let this = self.project();
 
         match this.policy.before_poll(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(()) => this.inner.as_mut().poll(cx),
+            Poll::Ready(()) => this.inner.poll(cx),
         }
     }
 }
@@ -59,7 +94,7 @@ impl<F: Future, P: Policy + Unpin> Future for Chaos<F, P> {
 #[derive(Builder)]
 #[builder(pattern = "owned")]
 pub struct MergedPolicy {
-    policies: Vec<Box<dyn Policy>>,
+    policies: Vec<Box<dyn Policy + Send>>,
     strategy: Strategy,
 }
 
@@ -105,12 +140,12 @@ impl Policy for ExtraYields {
 
 #[derive(Clone, Builder)]
 pub struct BlockingFuture {
-    max_block: Duration,
+    block: Range<Duration>,
 }
 
 impl Policy for BlockingFuture {
     fn before_poll(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
-        let delay = rand::random_range(Duration::default()..=self.max_block);
+        let delay = rand::random_range(self.block.clone());
         std::thread::sleep(delay);
         Poll::Ready(())
     }
@@ -141,7 +176,7 @@ impl Policy for CanPanic {
 
 #[derive(Builder)]
 pub struct DelayedFuture {
-    max_delay: Duration,
+    delay: Range<Duration>,
     #[builder(setter(skip))]
     sleep: Option<futures_timer::Delay>,
 }
@@ -149,7 +184,7 @@ pub struct DelayedFuture {
 impl Policy for DelayedFuture {
     fn before_poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         let sleep = self.sleep.get_or_insert_with(|| {
-            let delay = rand::random_range(Duration::default()..=self.max_delay);
+            let delay = rand::random_range(self.delay.clone());
             futures_timer::Delay::new(delay)
         });
         ready!(Pin::new(sleep).poll(cx));
