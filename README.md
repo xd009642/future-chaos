@@ -24,3 +24,8 @@ async fn foo() {
 `policy = ...` cannot be combined with `policies(...)` or `strategy`.
 
 For library code wrapping will have to be done at the callsites most likely.
+
+## Roadmap
+
+* Seeded runs
+* Replaying failures to reproduce things we find that are wrong
