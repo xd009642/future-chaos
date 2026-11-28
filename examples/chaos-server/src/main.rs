@@ -1,7 +1,7 @@
 use axum::{Router, extract::State, http::StatusCode, routing::get};
 use future_chaos::{
     BlockingFutureBuilder, DelayedFutureBuilder, ExtraYields, MergedPolicy, MergedPolicyBuilder,
-    NeverFinish, Strategy, chaos,
+    NeverPoll, Strategy, chaos,
 };
 use reqwest::Client;
 use std::{
@@ -57,7 +57,7 @@ async fn load_message() -> Result<&'static str, StatusCode> {
 
 async fn never_finish(State(state): State<Arc<AppState>>) -> Result<String, StatusCode> {
     // Keep the timeout outside the chaos future so it can progress even when
-    // NeverFinish prevents the client call from being polled.
+    // NeverPoll prevents the client call from being polled.
     match tokio::time::timeout(REQUEST_TIMEOUT, call_backend(&state.client)).await {
         Ok(Ok(message)) => Ok(message),
         Ok(Err(error)) => {
@@ -133,7 +133,7 @@ fn backend_policy() -> Result<MergedPolicy, Box<dyn Error + Send + Sync>> {
 
     Ok(MergedPolicyBuilder::default()
         .policies(vec![
-            Box::new(NeverFinish),
+            Box::new(NeverPoll),
             Box::new(blocking),
             Box::new(delay),
         ])

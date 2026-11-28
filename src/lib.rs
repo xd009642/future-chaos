@@ -2,15 +2,15 @@ use derive_builder::Builder;
 use pin_project_lite::pin_project;
 use rand::seq::IndexedMutRandom;
 use std::future::Future;
+use std::ops::Range;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
-use std::ops::Range;
 
 #[cfg(feature = "attributes")]
 pub use future_chaos_macros::chaos;
 
-pub trait ChaosInstrument<P>: Sized {
+pub trait ChaosInstrument<P>: Sized + Future {
     fn chaos(self, policy: P) -> ChaosFuture<Self, P> {
         ChaosFuture {
             inner: Chaos::new(self, policy),
@@ -18,11 +18,11 @@ pub trait ChaosInstrument<P>: Sized {
     }
 }
 
-impl<T: Sized, P> ChaosInstrument<P> for T {}
+impl<T: Sized + Future, P> ChaosInstrument<P> for T {}
 
 pin_project! {
     #[must_use = "futures do nothing unless you `.await` or poll them"]
-    pub struct ChaosFuture<T, P> {
+    pub struct ChaosFuture<T: Future, P> {
         #[pin]
         inner: Chaos<T, P>,
     }
@@ -55,25 +55,36 @@ pub enum Strategy {
 // Completion-order variation (trying to shift the time between things)
 
 pub trait Policy {
-    // May panic. Returning Pending must arrange a wakeup,
-    // unless deliberately injecting a permanent stall.
-    fn before_poll(&mut self, cx: &mut Context<'_>) -> Poll<()>;
-}
+    /// Before choosing to poll the future decide if we're ready for the future to poll or if we'll
+    /// without the poll.
+    fn before_poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
+    }
 
-pin_project! {
-    pub struct Chaos<Fut, Policy> {
-        #[pin]
-        inner: Fut,
-        policy: Policy,
+    fn after_poll(&mut self) {}
+
+    /// After the future has completed deciding if we're ready to return the future or not.
+    fn after_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
     }
 }
 
-impl<F, P> Chaos<F, P> {
+pin_project! {
+    pub struct Chaos<Fut: Future, Policy> {
+        #[pin]
+        inner: Fut,
+        policy: Policy,
+        output: Option<Fut::Output>
+    }
+}
+
+impl<F: Future, P> Chaos<F, P> {
     #[must_use = "futures do nothing unless you `.await` or poll them"]
     pub fn new(future: F, policy: P) -> Self {
         Self {
             inner: future,
             policy,
+            output: None,
         }
     }
 }
@@ -83,10 +94,33 @@ impl<F: Future, P: Policy + Unpin> Future for Chaos<F, P> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-
-        match this.policy.before_poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(()) => this.inner.poll(cx),
+        if this.output.is_some() {
+            if this.policy.after_ready(cx).is_ready() {
+                Poll::Ready(this.output.take().unwrap())
+            } else {
+                Poll::Pending
+            }
+        } else {
+            match this.policy.before_poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(()) => {
+                    let res = this.inner.poll(cx);
+                    this.policy.after_poll();
+                    if res.is_ready() {
+                        if this.policy.after_ready(cx).is_ready() {
+                            res
+                        } else {
+                            *this.output = match res {
+                                Poll::Ready(v) => Some(v),
+                                Poll::Pending => unreachable!(),
+                            };
+                            Poll::Pending
+                        }
+                    } else {
+                        Poll::Pending
+                    }
+                }
+            }
         }
     }
 }
@@ -96,10 +130,13 @@ impl<F: Future, P: Policy + Unpin> Future for Chaos<F, P> {
 pub struct MergedPolicy {
     policies: Vec<Box<dyn Policy + Send>>,
     strategy: Strategy,
+    #[builder(setter(skip))]
+    selected_policy: Option<usize>,
 }
 
 impl Policy for MergedPolicy {
     fn before_poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.selected_policy = None;
         match self.strategy {
             Strategy::Combine => {
                 for policy in self.policies.iter_mut() {
@@ -110,8 +147,45 @@ impl Policy for MergedPolicy {
                 Poll::Ready(())
             }
             Strategy::SelectRandom => {
+                if self.policies.is_empty() {
+                    return Poll::Ready(());
+                }
+                let index = rand::random_range(0..self.policies.len());
+                // after_poll must notify the child that permitted this poll.
+                self.selected_policy = Some(index);
+                self.policies[index].before_poll(cx)
+            }
+        }
+    }
+
+    fn after_poll(&mut self) {
+        match self.strategy {
+            Strategy::Combine => {
+                for policy in &mut self.policies {
+                    policy.after_poll();
+                }
+            }
+            Strategy::SelectRandom => {
+                if let Some(index) = self.selected_policy.take() {
+                    self.policies[index].after_poll();
+                }
+            }
+        }
+    }
+
+    fn after_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        match self.strategy {
+            Strategy::Combine => {
+                for policy in self.policies.iter_mut() {
+                    if policy.after_ready(cx) == Poll::Pending {
+                        return Poll::Pending;
+                    }
+                }
+                Poll::Ready(())
+            }
+            Strategy::SelectRandom => {
                 if let Some(policy) = self.policies.choose_mut(&mut rand::rng()) {
-                    policy.before_poll(cx)
+                    policy.after_ready(cx)
                 } else {
                     Poll::Ready(())
                 }
@@ -152,10 +226,43 @@ impl Policy for BlockingFuture {
 }
 
 #[derive(Clone)]
-pub struct NeverFinish;
+pub struct NeverPoll;
 
-impl Policy for NeverFinish {
+impl Policy for NeverPoll {
     fn before_poll(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
+        Poll::Pending
+    }
+}
+
+#[derive(Clone, Builder)]
+pub struct StallAfterPolls {
+    successful_polls: Range<usize>,
+    #[builder(setter(skip))]
+    polls_left: Option<usize>,
+}
+
+impl Policy for StallAfterPolls {
+    fn before_poll(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
+        let polls_left = self.polls_left.get_or_insert_with(|| {
+            let polls = rand::random_range(self.successful_polls.clone());
+            polls
+        });
+        if *polls_left == 0 {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    }
+
+    fn after_poll(&mut self) {
+        self.polls_left = self.polls_left.map(|x| x.saturating_sub(1));
+    }
+}
+
+pub struct WithholdResult;
+
+impl Policy for WithholdResult {
+    fn after_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         Poll::Pending
     }
 }
@@ -190,5 +297,116 @@ impl Policy for DelayedFuture {
         ready!(Pin::new(sleep).poll(cx));
         self.sleep = None;
         Poll::Ready(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::{Arc, Mutex};
+    use std::task::Waker;
+
+    /// A sibling's injected yields must not consume the inner future's poll budget.
+    #[test]
+    fn combined_stall_counts_only_inner_polls() {
+        let polls = Cell::new(0);
+        let inner = std::future::poll_fn(|cx| {
+            polls.set(polls.get() + 1);
+            cx.waker().wake_by_ref();
+            Poll::<()>::Pending
+        });
+        let stall = StallAfterPollsBuilder::default()
+            .successful_polls(2..3)
+            .build()
+            .expect("poll range supplied");
+        let policy = MergedPolicyBuilder::default()
+            .policies(vec![Box::new(stall), Box::new(ExtraYields::default())])
+            .strategy(Strategy::Combine)
+            .build()
+            .expect("all combiner fields supplied");
+        let mut future = Box::pin(Chaos::new(inner, policy));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        for _ in 0..10 {
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(polls.get(), 2);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum PollEvent {
+        Before(usize),
+        After(usize),
+    }
+
+    struct RecordPolls {
+        id: usize,
+        events: Arc<Mutex<Vec<PollEvent>>>,
+    }
+
+    impl Policy for RecordPolls {
+        fn before_poll(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
+            self.events
+                .lock()
+                .expect("poll event mutex poisoned")
+                .push(PollEvent::Before(self.id));
+            Poll::Ready(())
+        }
+
+        fn after_poll(&mut self) {
+            self.events
+                .lock()
+                .expect("poll event mutex poisoned")
+                .push(PollEvent::After(self.id));
+        }
+    }
+
+    /// Every random selection must receive its own notification, with no siblings notified.
+    #[test]
+    fn random_selection_notifies_the_child_that_permitted_the_poll() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let policies: Vec<Box<dyn Policy + Send>> = (0..3)
+            .map(|id| {
+                Box::new(RecordPolls {
+                    id,
+                    events: Arc::clone(&events),
+                }) as Box<dyn Policy + Send>
+            })
+            .collect();
+        let policy = MergedPolicyBuilder::default()
+            .policies(policies)
+            .strategy(Strategy::SelectRandom)
+            .build()
+            .expect("all combiner fields supplied");
+        let mut future = Box::pin(Chaos::new(std::future::pending::<()>(), policy));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        for _ in 0..64 {
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+            let mut events = events.lock().expect("poll event mutex poisoned");
+            assert!(matches!(
+                events.as_slice(),
+                [PollEvent::Before(selected), PollEvent::After(notified)]
+                    if selected == notified
+            ));
+            events.clear();
+        }
+    }
+
+    /// An empty combiner permits polling without requiring a selected child.
+    #[test]
+    fn empty_combiners_allow_completion() {
+        for strategy in [Strategy::Combine, Strategy::SelectRandom] {
+            let policy = MergedPolicyBuilder::default()
+                .policies(Vec::new())
+                .strategy(strategy)
+                .build()
+                .expect("all combiner fields supplied");
+            let mut future = Box::pin(Chaos::new(std::future::ready(42), policy));
+            let mut cx = Context::from_waker(Waker::noop());
+
+            assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(42));
+        }
     }
 }
