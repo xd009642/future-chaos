@@ -194,6 +194,10 @@ impl Policy for MergedPolicy {
     }
 }
 
+/// Adds in an extra yield at every poll. This may obscure errors where the extra yields cause
+/// things like cooperative scheduling to kick in earlier. However, in cases where it's assumed
+/// that the result is ready after the first poll this could reveal errors (including cases like
+/// future lock).
 #[derive(Default)]
 pub struct ExtraYields {
     yielded: bool,
@@ -259,6 +263,8 @@ impl Policy for StallAfterPolls {
     }
 }
 
+/// Polls a future but withholds a result. This might actually introduce errors into otherwise sound
+/// code by a resource being consumed or released and the caller then becoming unaware of this.
 pub struct WithholdResult;
 
 impl Policy for WithholdResult {

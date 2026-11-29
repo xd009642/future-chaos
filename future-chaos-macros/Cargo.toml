@@ -8,4 +8,4 @@ proc-macro = true
 
 [dependencies]
 quote = "1"
-syn = { version = "3", features = ["full"] }
+syn = { version = "3", features = ["full", "visit-mut"] }

@@ -1,5 +1,5 @@
 [workspace]
-members = ["examples/chaos-server","future-chaos-macros"]
+members = ["examples/chaos-server", "examples/futurelock", "future-chaos-macros"]
 resolver = "3"
 
 [package]
