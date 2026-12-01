@@ -17,6 +17,7 @@ futures-timer = "3.0.4"
 future-chaos-macros = { path = "future-chaos-macros", optional = true }
 pin-project-lite = "0.2.18"
 rand = "0.10.4"
+futures = "0.3.34"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros", "rt"] }

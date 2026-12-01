@@ -5,6 +5,8 @@ use syn::parse::{Parse, ParseStream};
 use syn::visit_mut::{self, VisitMut};
 use syn::{Expr, Ident, ItemFn, Token, parse_macro_input, parse_quote};
 
+mod concurrency;
+
 struct ChaosArgs {
     policy: Expr,
 }
@@ -30,10 +32,19 @@ impl Parse for ChaosArgs {
 /// Wraps each explicit `.await` in an async function with a chaos policy.
 ///
 /// Use `#[chaos(policy = make_policy())]`. The policy expression is evaluated
-/// afresh whenever an instrumented await is reached, so each await owns its
-/// policy state. Nested async blocks and closures are included; nested items
-/// (such as local functions) and awaits inside macro invocations are not.
-/// Functions without explicit awaits are unchanged.
+/// afresh whenever an instrumented future is constructed, so each wrapper owns
+/// its policy state. Nested async blocks and closures are included.
+///
+/// Tokio's `select!` and `join!` are also instrumented, wrapping each branch
+/// future and traversing branch expressions, select guards and handlers. Both
+/// `tokio::select!` / `tokio::join!` and unqualified calls are recognized;
+/// unqualified calls are assumed to use Tokio's syntax. Renamed imports and
+/// other qualified paths are not resolved.
+/// Select constructs policies even for disabled branches, just as Tokio
+/// evaluates their future expressions; only selected handlers are executed.
+///
+/// Nested items (such as local functions) and other macro inputs are untouched.
+/// Functions without awaits or recognized macros are unchanged.
 #[proc_macro_attribute]
 pub fn chaos(args: TokenStream, input: TokenStream) -> TokenStream {
     let args = parse_macro_input!(args as ChaosArgs);
@@ -45,15 +56,30 @@ pub fn chaos(args: TokenStream, input: TokenStream) -> TokenStream {
             .into();
     }
 
-    WrapAwaits {
+    let mut wrapper = WrapAwaits {
         policy: &args.policy,
+        error: None,
+    };
+    wrapper.visit_block_mut(&mut function.block);
+    if let Some(error) = wrapper.error {
+        return error.into_compile_error().into();
     }
-    .visit_block_mut(&mut function.block);
     quote!(#function).into()
 }
 
 struct WrapAwaits<'a> {
     policy: &'a Expr,
+    error: Option<syn::Error>,
+}
+
+impl WrapAwaits<'_> {
+    fn wrap_future(&self, base: &Expr) -> Expr {
+        let policy = self.policy;
+        parse_quote!(::future_chaos::Chaos::new(
+            ::core::future::IntoFuture::into_future(#base),
+            #policy
+        ))
+    }
 }
 
 impl VisitMut for WrapAwaits<'_> {
@@ -61,12 +87,17 @@ impl VisitMut for WrapAwaits<'_> {
         // Visit the original operand first so chained awaits are each wrapped
         // once, without recursing into the generated wrapper or policy.
         visit_mut::visit_expr_await_mut(self, expr);
-        let base = &expr.base;
-        let policy = self.policy;
-        expr.base = Box::new(parse_quote!(::future_chaos::Chaos::new(
-            ::core::future::IntoFuture::into_future(#base),
-            #policy
-        )));
+        expr.base = Box::new(self.wrap_future(&expr.base));
+    }
+
+    fn visit_macro_mut(&mut self, mac: &mut syn::Macro) {
+        if let Err(error) = concurrency::instrument(mac, self) {
+            if let Some(previous) = &mut self.error {
+                previous.combine(error);
+            } else {
+                self.error = Some(error);
+            }
+        }
     }
 
     fn visit_item_mut(&mut self, _item: &mut syn::Item) {

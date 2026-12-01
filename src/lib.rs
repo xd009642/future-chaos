@@ -1,4 +1,5 @@
 use derive_builder::Builder;
+use futures::future::FusedFuture;
 use pin_project_lite::pin_project;
 use rand::seq::IndexedMutRandom;
 use std::future::Future;
@@ -6,6 +7,7 @@ use std::ops::Range;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
+
 
 #[cfg(feature = "attributes")]
 pub use future_chaos_macros::chaos;
@@ -25,6 +27,12 @@ pin_project! {
     pub struct ChaosFuture<T: Future, P> {
         #[pin]
         inner: Chaos<T, P>,
+    }
+}
+
+impl<T: Future, P: Policy + Unpin> FusedFuture for ChaosFuture<T, P> { 
+    fn is_terminated(&self) -> bool {
+        self.inner.is_terminated()
     }
 }
 
@@ -74,7 +82,8 @@ pin_project! {
         #[pin]
         inner: Fut,
         policy: Policy,
-        output: Option<Fut::Output>
+        output: Option<Fut::Output>,
+        terminated: bool,
     }
 }
 
@@ -85,7 +94,14 @@ impl<F: Future, P> Chaos<F, P> {
             inner: future,
             policy,
             output: None,
+            terminated: false,
         }
+    }
+}
+
+impl<F: Future, P: Policy + Unpin> FusedFuture for Chaos<F, P> {
+    fn is_terminated(&self) -> bool {
+        self.terminated
     }
 }
 
@@ -96,6 +112,7 @@ impl<F: Future, P: Policy + Unpin> Future for Chaos<F, P> {
         let this = self.project();
         if this.output.is_some() {
             if this.policy.after_ready(cx).is_ready() {
+                *this.terminated = true;
                 Poll::Ready(this.output.take().unwrap())
             } else {
                 Poll::Pending
@@ -108,6 +125,7 @@ impl<F: Future, P: Policy + Unpin> Future for Chaos<F, P> {
                     this.policy.after_poll();
                     if res.is_ready() {
                         if this.policy.after_ready(cx).is_ready() {
+                            *this.terminated = res.is_ready();
                             res
                         } else {
                             *this.output = match res {

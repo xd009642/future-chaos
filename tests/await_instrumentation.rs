@@ -124,3 +124,135 @@ fn into_future_operands_are_converted_once() {
     assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(42));
     assert_eq!(conversions.get(), 1);
 }
+
+/// Both qualified and imported joins wrap every branch, including nested joins,
+/// while retaining tuple order and Tokio's optional biased prefix.
+#[tokio::test]
+async fn join_instruments_nested_branches() {
+    use tokio::join;
+
+    #[chaos(policy = {
+        created.set(created.get() + 1);
+        ExtraYields::default()
+    })]
+    async fn work(created: &Cell<usize>) -> (usize, (usize, usize)) {
+        tokio::join!(biased; ready(20), async {
+            let value = ready(10).await;
+            join!(ready(value), ready(12),)
+        })
+    }
+
+    let created = Cell::new(0);
+    let mut future = Box::pin(work(&created));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(future.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(created.get(), 2);
+    for _ in 0..16 {
+        if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+            assert_eq!(result, (20, (10, 12)));
+            assert_eq!(created.get(), 5);
+            return;
+        }
+    }
+    panic!("joined ready futures must complete despite the injected yields");
+}
+
+/// Select rewriting preserves pattern rejection, guard evaluation, comma-less
+/// block handlers and else, while instrumenting awaits in guards and handlers.
+#[tokio::test]
+async fn select_instruments_branches_guards_and_handlers() {
+    #[chaos(policy = {
+        created.set(created.get() + 1);
+        ExtraYields::default()
+    })]
+    async fn work(created: &Cell<usize>, enabled: bool) -> usize {
+        tokio::select! {
+            biased;
+            Some(value) = ready(None::<usize>) => { value }
+            value = ready(20), if ready(enabled).await => {
+                ready(value + 22).await
+            }
+            else => ready(7).await,
+        }
+    }
+
+    for (enabled, expected) in [(true, 42), (false, 7)] {
+        let created = Cell::new(0);
+        let mut future = Box::pin(work(&created, enabled));
+        let mut cx = Context::from_waker(Waker::noop());
+        // Guard expressions run before any branch futures are constructed.
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(created.get(), 1);
+        let result = (0..16).find_map(|_| match future.as_mut().poll(&mut cx) {
+            Poll::Ready(result) => Some(result),
+            Poll::Pending => None,
+        });
+        assert_eq!(result, Some(expected));
+        // Tokio constructs disabled branch futures too; only the chosen handler
+        // or else expression constructs its additional await policy.
+        assert_eq!(created.get(), 4);
+    }
+}
+
+/// A wrapper must borrow the selected future rather than move it, and imported
+/// select calls must retain the default (unbiased) syntax.
+#[tokio::test]
+async fn select_preserves_borrowed_futures() {
+    use tokio::select;
+
+    #[chaos(policy = ExtraYields::default())]
+    async fn work() -> usize {
+        let mut primary = Box::pin(ready(40));
+        let result = select! {
+            value = &mut primary => value + 2,
+            _ = std::future::pending::<()>() => 0,
+        };
+        drop(primary);
+        result
+    }
+
+    let mut future = Box::pin(work());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(future.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(42));
+}
+
+/// Empty joins and else-only selects are valid Tokio calls. With no branch
+/// futures, only the explicit await in the else handler should be instrumented.
+#[tokio::test]
+async fn empty_concurrency_macros_preserve_their_results() {
+    #[chaos(policy = ExtraYields::default())]
+    async fn work() -> usize {
+        let () = tokio::join!();
+        let () = tokio::join!(biased;);
+        tokio::select! { biased; else => ready(42).await }
+    }
+
+    let mut future = Box::pin(work());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(future.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(42));
+}
+
+/// A qualified macro from another module may have unrelated syntax and must
+/// remain opaque even if its final path segment happens to be `join`.
+#[test]
+fn unrelated_qualified_macros_are_untouched() {
+    mod unrelated {
+        macro_rules! join {
+            ($value:expr) => {
+                $value
+            };
+        }
+        pub(super) use join;
+    }
+
+    #[chaos(policy = panic!("unrelated macros must remain opaque"))]
+    async fn work() -> usize {
+        unrelated::join!(ready(42).await)
+    }
+
+    let mut future = Box::pin(work());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(42));
+}
