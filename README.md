@@ -5,24 +5,58 @@ Currently, I don't see a way to do this without manually instrumenting every fut
 
 
 ```rust
-#[chaos(policies(yielding, delay, panic), strategy = Strategy::Combine)]
-async fn foo() {
+use future_chaos::{DelayedFutureBuilder, chaos};
+use std::time::Duration;
 
+#[chaos(policy = DelayedFutureBuilder::default()
+    .delay(Duration::from_millis(1)..Duration::from_millis(5))
+    .build()
+    .expect("delay range configured"))]
+async fn foo() -> u32 {
+    std::future::ready(42).await
 }
 ```
 
-Alternatively, supply an expression that constructs the complete policy:
+To combine policies, pass a function that constructs a `MergedPolicy`.
 
 ```rust
-#[chaos(policy = make_policy())]
-async fn foo() {
+use future_chaos::{DelayedFutureBuilder, ExtraYields, MergedPolicy, MergedPolicyBuilder, Strategy, chaos};
+use std::time::Duration;
 
+fn make_policy() -> MergedPolicy {
+    let delay = DelayedFutureBuilder::default()
+        .delay(Duration::from_millis(1)..Duration::from_millis(5))
+        .build()
+        .expect("delay range configured");
+
+    MergedPolicyBuilder::default()
+        .policies(vec![Box::new(ExtraYields::default()), Box::new(delay)])
+        .strategy(Strategy::Combine)
+        .build()
+        .expect("policies and strategy configured")
+}
+
+#[chaos(policy = make_policy())]
+async fn foo() -> u32 {
+    std::future::ready(42).await
 }
 ```
 
-`policy = ...` cannot be combined with `policies(...)` or `strategy`.
+More precise applications of policies needs to be done via individual instrumentation
+calls at the callsite i.e.
 
-For library code wrapping will have to be done at the callsites most likely.
+```rust 
+use future_chaos::{ChaosInstrument, DelayedFutureBuilder};
+
+async fn foo() -> u32 {
+    let policy = DelayedFutureBuilder::default()
+        .delay(Duration::from_millis(1)..Duration::from_millis(5))
+        .build()
+        .expect("delay range configured");
+
+    std::future::ready(42).chaos(policy).await;
+}
+```
 
 The way this macro works is to create the given policy around every
 await point in the function. This is because if an awake point returns
