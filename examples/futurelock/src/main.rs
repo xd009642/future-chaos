@@ -1,63 +1,72 @@
-use std::{process::ExitCode, time::Duration};
-use tokio::{sync::Mutex, time::timeout};
-
-#[derive(Debug, PartialEq, Eq)]
-enum Completed {
-    Primary,
-    Fallback,
-}
+use std::{process::ExitCode, sync::Arc, time::Duration};
+use tokio::{
+    sync::{Mutex, oneshot},
+    task::{JoinHandle, yield_now},
+    time::timeout,
+};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    let lock = Mutex::new(());
-    // The watchdog belongs outside the stuck task's operation so it keeps being
-    // polled even after select! commits to the fallback.
-    let outcome = timeout(Duration::from_millis(100), run(&lock)).await;
+    let lock = Arc::new(Mutex::new(()));
+    let background = start_background_task(lock.clone()).await;
+    let outcome = timeout(Duration::from_millis(500), do_stuff(lock.clone())).await;
+    let released_before_watchdog = background.is_finished();
+    background.await.expect("background task panicked");
+
     match outcome {
-        Err(_) if cfg!(feature = "future-chaos") => {
-            // timeout owns and drops run(), including its abandoned primary.
-            assert!(lock.try_lock().is_ok(), "watchdog must release the mutex");
-            println!("Futurelock reproduced: fallback could not acquire the mutex.");
-            println!("The watchdog cancelled the operation and released the mutex.");
+        Err(_) if released_before_watchdog => {
+            assert!(lock.try_lock().is_ok(), "cancelling op1 must free the lock");
+            println!(
+                "Futurelock reproduced: op2 was still waiting after the background task released the lock."
+            );
             ExitCode::SUCCESS
         }
-        Ok(Completed::Primary) if !cfg!(feature = "future-chaos") => {
-            println!("Without chaos, primary completes before fallback starts.");
-            ExitCode::SUCCESS
-        }
+        Ok(()) if !cfg!(feature = "future-chaos") => ExitCode::SUCCESS,
         outcome => {
-            eprintln!("Unexpected outcome: {outcome:?}");
+            eprintln!("Unexpected result from do_stuff: {outcome:?}");
             ExitCode::FAILURE
         }
     }
 }
 
-async fn run(lock: &Mutex<()>) -> Completed {
-    let mut primary = Box::pin(operation(lock));
-    tokio::select! {
-        // Poll primary first. Fallback yields once so the instrumented primary
-        // can get past the mutex acquisition's injected yield and take the lock.
-        biased;
-        _ = &mut primary => Completed::Primary,
-        _ = tokio::task::yield_now() => {
-            // Deliberate bug in chaos mode: primary still owns the mutex, but
-            // select! no longer polls it while this handler waits for that mutex.
-            // Fix: insert `drop(primary);` here to cancel it and release its guard
-            // before awaiting the fallback. This assumes cancellation is acceptable;
-            // otherwise run the primary in a separate task so it keeps progressing.
-            operation(lock).await;
-            Completed::Fallback
-        }
-    }
+async fn start_background_task(lock: Arc<Mutex<()>>) -> JoinHandle<()> {
+    let (acquired, ready) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _guard = lock.lock().await;
+        acquired.send(()).expect("main is waiting for the lock");
+        hold_lock().await;
+        println!("background task: releasing lock");
+    });
+    ready.await.expect("background task must acquire the lock");
+    task
 }
 
 #[cfg_attr(
     feature = "future-chaos",
-    future_chaos::chaos(policy = future_chaos::ExtraYields::default())
+    future_chaos::chaos(policy = future_chaos::DelayedFutureBuilder::default()
+        .delay(Duration::from_millis(20)..Duration::from_millis(30))
+        .build()
+        .expect("delay range supplied"))
 )]
-async fn operation(lock: &Mutex<()>) {
-    let _guard = lock.lock().await;
-    do_work().await;
+async fn hold_lock() {
+    yield_now().await;
 }
 
-async fn do_work() {}
+async fn do_stuff(lock: Arc<Mutex<()>>) {
+    let mut future1 = Box::pin(do_async_thing("op1", lock.clone()));
+    tokio::select! {
+        _ = &mut future1 => println!("do_stuff: op1 finished"),
+        _ = yield_now() => {
+            // Borrowing future1 above leaves op1 in the mutex queue ahead of
+            // op2. Dropping future1 here would cancel its reservation.
+            do_async_thing("op2", lock).await;
+        }
+    }
+    println!("do_stuff: all done");
+}
+
+async fn do_async_thing(label: &str, lock: Arc<Mutex<()>>) {
+    println!("{label}: waiting for lock");
+    let _guard = lock.lock().await;
+    println!("{label}: acquired lock");
+}
