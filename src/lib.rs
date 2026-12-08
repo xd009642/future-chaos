@@ -71,6 +71,8 @@ pub trait Policy {
 
     fn after_poll(&mut self) {}
 
+    fn after_pending(&mut self, _cx: &mut Context<'_>) {}
+
     /// After the future has completed deciding if we're ready to return the future or not.
     fn after_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         Poll::Ready(())
@@ -122,6 +124,9 @@ impl<F: Future, P: Policy + Unpin> Future for Chaos<F, P> {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(()) => {
                     let res = this.inner.poll(cx);
+                    if res.is_pending() {
+                        this.policy.after_pending(cx);
+                    }
                     this.policy.after_poll();
                     if res.is_ready() {
                         if this.policy.after_ready(cx).is_ready() {
@@ -321,6 +326,26 @@ impl Policy for DelayedFuture {
         ready!(Pin::new(sleep).poll(cx));
         self.sleep = None;
         Poll::Ready(())
+    }
+}
+
+/// Causes the future to wake after so many pending calls.
+pub struct SpuriousPolls {
+    remaining: usize,
+}
+
+impl SpuriousPolls {
+    pub fn new(budget: usize) -> Self {
+        Self { remaining: budget }
+    }
+}
+
+impl Policy for SpuriousPolls {
+    fn after_pending(&mut self, cx: &mut Context<'_>) {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            cx.waker().wake_by_ref();
+        }
     }
 }
 
