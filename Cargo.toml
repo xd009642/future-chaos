@@ -6,6 +6,13 @@ resolver = "3"
 name = "future-chaos"
 version = "0.1.0"
 edition = "2024"
+description = "Chaos testing for Rust futures"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/xd009642/future-chaos"
+homepage = "https://github.com/xd009642/future-chaos"
+documentation = "https://docs.rs/future-chaos"
+readme = "README.md"
+include = ["src/**", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [features]
 default = ["attributes"]
@@ -14,7 +21,7 @@ attributes = ["future-chaos-macros"]
 [dependencies]
 derive_builder = "0.20.2"
 futures-timer = "3.0.4"
-future-chaos-macros = { path = "future-chaos-macros", optional = true }
+future-chaos-macros = { version = "0.1.0", path = "future-chaos-macros", optional = true }
 pin-project-lite = "0.2.18"
 rand = "0.10.4"
 futures = "0.3.34"

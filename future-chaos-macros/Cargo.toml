@@ -2,6 +2,12 @@
 name = "future-chaos-macros"
 version = "0.1.0"
 edition = "2024"
+description = "Attribute macro for instrumenting Rust futures with chaos policies"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/xd009642/future-chaos"
+homepage = "https://github.com/xd009642/future-chaos"
+documentation = "https://docs.rs/future-chaos-macros"
+readme = "../README.md"
 
 [lib]
 proc-macro = true
