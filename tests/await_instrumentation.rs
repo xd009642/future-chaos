@@ -194,6 +194,24 @@ async fn select_instruments_branches_guards_and_handlers() {
     }
 }
 
+/// Tuple and slice patterns after comma-less blocks start new select branches.
+#[tokio::test]
+async fn select_accepts_tuple_and_slice_patterns_after_blocks() {
+    #[chaos(policy = ExtraYields::default())]
+    async fn work(first: bool, second: bool) -> i32 {
+        tokio::select! {
+            biased;
+            v = ready(1), if first => { v }
+            (a, b) = ready((2, 3)), if second => { a + b }
+            [x] = ready([7]) => { x }
+        }
+    }
+
+    assert_eq!(work(true, true).await, 1);
+    assert_eq!(work(false, true).await, 5);
+    assert_eq!(work(false, false).await, 7);
+}
+
 /// A wrapper must borrow the selected future rather than move it, and imported
 /// select calls must retain the default (unbiased) syntax.
 #[tokio::test]

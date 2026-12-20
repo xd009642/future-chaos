@@ -5,6 +5,7 @@ use syn::{
     Expr, Macro, Pat, Token,
     parse::{Parse, ParseStream},
     punctuated::Punctuated,
+    token::Brace,
     visit_mut::VisitMut,
 };
 
@@ -106,9 +107,14 @@ impl Parse for Select {
                 None
             };
             input.parse::<Token![=>]>()?;
-            let handler = input.parse::<Expr>()?;
-            // Tokio permits omitting the comma after a block handler, including
-            // when another branch follows. Other expressions need a separator.
+            // Tokio matches blocks first and allows the comma to be omitted.
+            // Parsing a full expression would consume a following tuple or
+            // slice pattern as a call or index on the block.
+            let handler = if input.peek(Brace) {
+                Expr::Block(input.parse()?)
+            } else {
+                input.parse()?
+            };
             if input.peek(Token![,]) {
                 input.parse::<Token![,]>()?;
             } else if !input.is_empty() && !matches!(handler, Expr::Block(_)) {
