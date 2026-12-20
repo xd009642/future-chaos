@@ -44,6 +44,8 @@ the system into weird places. As well as making sure things like timeout handlin
 Enough jibber jabber, here's some code. An example using future-chaos on a server endpoint:
 
 ```rust
+use future_chaos::{chao, DelayedFutureBuilder};
+
 #[chaos(policy = DelayedFutureBuilder::default()
     .delay(Duration::from_millis(10)..Duration::from_millis(100))
     .build()
@@ -56,6 +58,9 @@ async fn load_message() -> Result<&'static str, StatusCode> {
 
 Here the `policy` field accepts an Rust expression that returns a chaos policy. This one
 delays the time until the inner future is polled.
+
+When the attribute is applied to a future it will instrument all the await points inside as
+well as arguments to `tokio::join!` and branches in `tokio::select!` and `futures::select!`.
 
 ## Future Work
 
