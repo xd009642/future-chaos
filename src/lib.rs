@@ -8,7 +8,6 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-
 #[cfg(feature = "attributes")]
 pub use future_chaos_macros::chaos;
 
@@ -30,7 +29,7 @@ pin_project! {
     }
 }
 
-impl<T: Future, P: Policy + Unpin> FusedFuture for ChaosFuture<T, P> { 
+impl<T: Future, P: Policy + Unpin> FusedFuture for ChaosFuture<T, P> {
     fn is_terminated(&self) -> bool {
         self.inner.is_terminated()
     }
@@ -239,9 +238,26 @@ impl Policy for ExtraYields {
     }
 }
 
+// derive_builder checks for missing fields after validation. Check supplied
+// ranges here because rand panics on an empty range during polling.
+fn validate_range<T: Ord>(field: &str, range: Option<&Range<T>>) -> Result<(), String> {
+    if range.is_some_and(Range::is_empty) {
+        return Err(format!("{field} range start must be less than its end"));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Builder)]
+#[builder(build_fn(validate = "Self::validate"))]
 pub struct BlockingFuture {
+    /// The range of blocking durations must be nonempty (`start < end`).
     block: Range<Duration>,
+}
+
+impl BlockingFutureBuilder {
+    fn validate(&self) -> Result<(), String> {
+        validate_range("block", self.block.as_ref())
+    }
 }
 
 impl Policy for BlockingFuture {
@@ -262,10 +278,18 @@ impl Policy for NeverPoll {
 }
 
 #[derive(Clone, Builder)]
+#[builder(build_fn(validate = "Self::validate"))]
 pub struct StallAfterPolls {
+    /// The range of poll budgets must be nonempty (`start < end`).
     successful_polls: Range<usize>,
     #[builder(setter(skip))]
     polls_left: Option<usize>,
+}
+
+impl StallAfterPollsBuilder {
+    fn validate(&self) -> Result<(), String> {
+        validate_range("successful_polls", self.successful_polls.as_ref())
+    }
 }
 
 impl Policy for StallAfterPolls {
@@ -311,10 +335,18 @@ impl Policy for CanPanic {
 }
 
 #[derive(Builder)]
+#[builder(build_fn(validate = "Self::validate"))]
 pub struct DelayedFuture {
+    /// The range of delays must be nonempty (`start < end`).
     delay: Range<Duration>,
     #[builder(setter(skip))]
     sleep: Option<futures_timer::Delay>,
+}
+
+impl DelayedFutureBuilder {
+    fn validate(&self) -> Result<(), String> {
+        validate_range("delay", self.delay.as_ref())
+    }
 }
 
 impl Policy for DelayedFuture {
@@ -355,6 +387,62 @@ mod tests {
     use std::cell::Cell;
     use std::sync::{Arc, Mutex};
     use std::task::Waker;
+
+    /// Both duration policies must reject empty ranges before the first poll.
+    #[test]
+    fn duration_policies_reject_empty_ranges() {
+        for (start, end) in [(0, 0), (5, 5), (6, 5)] {
+            let range = Duration::from_millis(start)..Duration::from_millis(end);
+            let blocking = BlockingFutureBuilder::default()
+                .block(range.clone())
+                .build();
+            let delayed = DelayedFutureBuilder::default().delay(range.clone()).build();
+            assert!(blocking.is_err(), "block accepted {range:?}");
+            assert!(delayed.is_err(), "delay accepted {range:?}");
+        }
+    }
+
+    /// An empty range cannot supply a poll budget, even when both bounds are zero.
+    #[test]
+    fn stall_rejects_empty_poll_ranges() {
+        for (start, end) in [(0, 0), (5, 5), (6, 5)] {
+            let result = StallAfterPollsBuilder::default()
+                .successful_polls(start..end)
+                .build();
+            assert!(result.is_err(), "accepted {start}..{end}");
+        }
+    }
+
+    /// A half-open range containing only zero is valid.
+    #[test]
+    fn duration_policies_allow_zero_duration() {
+        use futures::executor::block_on;
+        use std::future::ready;
+
+        let range = Duration::ZERO..Duration::from_nanos(1);
+        let blocking = BlockingFutureBuilder::default()
+            .block(range.clone())
+            .build()
+            .expect("range contains one duration");
+        let delayed = DelayedFutureBuilder::default()
+            .delay(range)
+            .build()
+            .expect("range contains one duration");
+        assert_eq!(block_on(ready(42).chaos(blocking)), 42);
+        assert_eq!(block_on(ready(42).chaos(delayed)), 42);
+    }
+
+    /// A budget of zero stalls even a ready future on its first poll.
+    #[test]
+    fn stall_allows_zero_poll_budget() {
+        let policy = StallAfterPollsBuilder::default()
+            .successful_polls(0..1)
+            .build()
+            .expect("range contains one poll budget");
+        let mut future = Box::pin(std::future::ready(42).chaos(policy));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+    }
 
     /// A sibling's injected yields must not consume the inner future's poll budget.
     #[test]
