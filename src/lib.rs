@@ -156,6 +156,23 @@ pub struct MergedPolicy {
     selected_policy: Option<usize>,
 }
 
+impl MergedPolicy {
+    fn notify_poll_participants(&mut self, mut notify: impl FnMut(&mut dyn Policy)) {
+        match self.strategy {
+            Strategy::Combine => {
+                for policy in &mut self.policies {
+                    notify(policy.as_mut());
+                }
+            }
+            Strategy::SelectRandom => {
+                if let Some(index) = self.selected_policy {
+                    notify(self.policies[index].as_mut());
+                }
+            }
+        }
+    }
+}
+
 impl Policy for MergedPolicy {
     fn before_poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.selected_policy = None;
@@ -173,26 +190,20 @@ impl Policy for MergedPolicy {
                     return Poll::Ready(());
                 }
                 let index = rand::random_range(0..self.policies.len());
-                // after_poll must notify the child that permitted this poll.
+                // Both after_pending and after_poll belong to the same selection.
                 self.selected_policy = Some(index);
                 self.policies[index].before_poll(cx)
             }
         }
     }
 
+    fn after_pending(&mut self, cx: &mut Context<'_>) {
+        self.notify_poll_participants(|policy| policy.after_pending(cx));
+    }
+
     fn after_poll(&mut self) {
-        match self.strategy {
-            Strategy::Combine => {
-                for policy in &mut self.policies {
-                    policy.after_poll();
-                }
-            }
-            Strategy::SelectRandom => {
-                if let Some(index) = self.selected_policy.take() {
-                    self.policies[index].after_poll();
-                }
-            }
-        }
+        self.notify_poll_participants(|policy| policy.after_poll());
+        self.selected_policy = None;
     }
 
     fn after_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
@@ -471,9 +482,56 @@ mod tests {
         assert_eq!(polls.get(), 2);
     }
 
+    /// Each participating SpuriousPolls child should spend its own wake budget.
+    #[test]
+    fn merged_policies_forward_spurious_wakes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Wake;
+
+        struct WakeCount(AtomicUsize);
+
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn count_wakes(policy: impl Policy + Unpin) -> usize {
+            let count = Arc::new(WakeCount(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&count));
+            let mut cx = Context::from_waker(&waker);
+            let mut future = std::future::pending::<()>().chaos(policy);
+            for _ in 0..5 {
+                assert!(Pin::new(&mut future).poll(&mut cx).is_pending());
+            }
+            count.0.load(Ordering::Relaxed)
+        }
+
+        assert_eq!(count_wakes(SpuriousPolls::new(3)), 3);
+        for strategy in [Strategy::Combine, Strategy::SelectRandom] {
+            let policy = MergedPolicyBuilder::default()
+                .policies(vec![Box::new(SpuriousPolls::new(3))])
+                .strategy(strategy)
+                .build()
+                .expect("all combiner fields supplied");
+            assert_eq!(count_wakes(policy), 3, "{strategy:?}");
+        }
+
+        let combined = MergedPolicyBuilder::default()
+            .policies(vec![
+                Box::new(SpuriousPolls::new(1)),
+                Box::new(SpuriousPolls::new(2)),
+            ])
+            .strategy(Strategy::Combine)
+            .build()
+            .expect("all combiner fields supplied");
+        assert_eq!(count_wakes(combined), 3);
+    }
+
     #[derive(Debug, PartialEq, Eq)]
     enum PollEvent {
         Before(usize),
+        Pending(usize),
         After(usize),
     }
 
@@ -489,6 +547,13 @@ mod tests {
                 .expect("poll event mutex poisoned")
                 .push(PollEvent::Before(self.id));
             Poll::Ready(())
+        }
+
+        fn after_pending(&mut self, _cx: &mut Context<'_>) {
+            self.events
+                .lock()
+                .expect("poll event mutex poisoned")
+                .push(PollEvent::Pending(self.id));
         }
 
         fn after_poll(&mut self) {
@@ -524,8 +589,8 @@ mod tests {
             let mut events = events.lock().expect("poll event mutex poisoned");
             assert!(matches!(
                 events.as_slice(),
-                [PollEvent::Before(selected), PollEvent::After(notified)]
-                    if selected == notified
+                [PollEvent::Before(selected), PollEvent::Pending(pending), PollEvent::After(notified)]
+                    if selected == pending && selected == notified
             ));
             events.clear();
         }
