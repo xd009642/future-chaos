@@ -45,7 +45,7 @@ impl<T: Future, P: Policy + Unpin> Future for ChaosFuture<T, P> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Strategy {
-    /// Will iterate over the policies until one returns pending
+    /// Run policies in order, resuming at the child that returned pending.
     Combine,
     /// Select a random policy to run
     SelectRandom,
@@ -154,9 +154,28 @@ pub struct MergedPolicy {
     strategy: Strategy,
     #[builder(setter(skip))]
     selected_policy: Option<usize>,
+    // A SelectRandom parent can switch children between polling and completion,
+    // so an unfinished before_poll must not skip any after_ready hooks.
+    #[builder(setter(skip))]
+    next_before_poll: usize,
+    #[builder(setter(skip))]
+    next_after_ready: usize,
 }
 
 impl MergedPolicy {
+    fn poll_combined(
+        policies: &mut [Box<dyn Policy + Send>],
+        next: &mut usize,
+        mut poll: impl FnMut(&mut dyn Policy) -> Poll<()>,
+    ) -> Poll<()> {
+        for policy in &mut policies[*next..] {
+            ready!(poll(policy.as_mut()));
+            *next += 1;
+        }
+        *next = 0;
+        Poll::Ready(())
+    }
+
     fn notify_poll_participants(&mut self, mut notify: impl FnMut(&mut dyn Policy)) {
         match self.strategy {
             Strategy::Combine => {
@@ -178,12 +197,9 @@ impl Policy for MergedPolicy {
         self.selected_policy = None;
         match self.strategy {
             Strategy::Combine => {
-                for policy in self.policies.iter_mut() {
-                    if policy.before_poll(cx) == Poll::Pending {
-                        return Poll::Pending;
-                    }
-                }
-                Poll::Ready(())
+                Self::poll_combined(&mut self.policies, &mut self.next_before_poll, |policy| {
+                    policy.before_poll(cx)
+                })
             }
             Strategy::SelectRandom => {
                 if self.policies.is_empty() {
@@ -209,12 +225,9 @@ impl Policy for MergedPolicy {
     fn after_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         match self.strategy {
             Strategy::Combine => {
-                for policy in self.policies.iter_mut() {
-                    if policy.after_ready(cx) == Poll::Pending {
-                        return Poll::Pending;
-                    }
-                }
-                Poll::Ready(())
+                Self::poll_combined(&mut self.policies, &mut self.next_after_ready, |policy| {
+                    policy.after_ready(cx)
+                })
             }
             Strategy::SelectRandom => {
                 if let Some(policy) = self.policies.choose_mut(&mut rand::rng()) {
@@ -455,6 +468,79 @@ mod tests {
         assert!(future.as_mut().poll(&mut cx).is_pending());
     }
 
+    fn combine(policies: Vec<Box<dyn Policy + Send>>) -> MergedPolicy {
+        MergedPolicyBuilder::default()
+            .policies(policies)
+            .strategy(Strategy::Combine)
+            .build()
+            .expect("all combiner fields supplied")
+    }
+
+    /// Each child adds one yield before each actual poll of the inner future.
+    #[test]
+    fn combined_yields_are_additive_per_inner_poll() {
+        let children = 4;
+        let policies = (0..children)
+            .map(|_| Box::new(ExtraYields::default()) as Box<dyn Policy + Send>)
+            .collect();
+        let polls = Cell::new(0);
+        let inner = std::future::poll_fn(|cx| {
+            polls.set(polls.get() + 1);
+            if polls.get() == 1 {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                Poll::Ready(42)
+            }
+        });
+        let mut future = Box::pin(inner.chaos(combine(policies)));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        for (previous_polls, expected) in [(0, Poll::Pending), (1, Poll::Ready(42))] {
+            for _ in 0..children {
+                assert!(future.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(polls.get(), previous_polls);
+            }
+            assert_eq!(future.as_mut().poll(&mut cx), expected);
+            assert_eq!(polls.get(), previous_polls + 1);
+        }
+    }
+
+    /// Withholding a completed result must not restart earlier children's delays.
+    #[test]
+    fn combined_yields_after_ready_are_additive() {
+        struct YieldAfterReady(ExtraYields);
+
+        impl Policy for YieldAfterReady {
+            fn after_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+                self.0.before_poll(cx)
+            }
+        }
+
+        let policy = combine(vec![
+            Box::new(YieldAfterReady(ExtraYields::default())),
+            Box::new(YieldAfterReady(ExtraYields::default())),
+        ]);
+        let mut future = Box::pin(std::future::ready(42).chaos(policy));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(42));
+    }
+
+    /// A random parent can let a sibling poll the future, then select this
+    /// combiner to handle completion while its own before_poll is suspended.
+    #[test]
+    fn combined_completion_starts_at_the_first_child() {
+        let mut policy = combine(vec![
+            Box::new(WithholdResult),
+            Box::new(ExtraYields::default()),
+        ]);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(policy.before_poll(&mut cx).is_pending());
+        assert!(policy.after_ready(&mut cx).is_pending());
+    }
+
     /// A sibling's injected yields must not consume the inner future's poll budget.
     #[test]
     fn combined_stall_counts_only_inner_polls() {
@@ -468,11 +554,7 @@ mod tests {
             .successful_polls(2..3)
             .build()
             .expect("poll range supplied");
-        let policy = MergedPolicyBuilder::default()
-            .policies(vec![Box::new(stall), Box::new(ExtraYields::default())])
-            .strategy(Strategy::Combine)
-            .build()
-            .expect("all combiner fields supplied");
+        let policy = combine(vec![Box::new(stall), Box::new(ExtraYields::default())]);
         let mut future = Box::pin(Chaos::new(inner, policy));
         let mut cx = Context::from_waker(Waker::noop());
 
@@ -517,14 +599,10 @@ mod tests {
             assert_eq!(count_wakes(policy), 3, "{strategy:?}");
         }
 
-        let combined = MergedPolicyBuilder::default()
-            .policies(vec![
-                Box::new(SpuriousPolls::new(1)),
-                Box::new(SpuriousPolls::new(2)),
-            ])
-            .strategy(Strategy::Combine)
-            .build()
-            .expect("all combiner fields supplied");
+        let combined = combine(vec![
+            Box::new(SpuriousPolls::new(1)),
+            Box::new(SpuriousPolls::new(2)),
+        ]);
         assert_eq!(count_wakes(combined), 3);
     }
 
