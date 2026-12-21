@@ -213,17 +213,17 @@ Validation runners with known broken/fixed pairs:
 ```
 
 The agent produces a directory with `broken.patch`, optional `fixed.patch`, and
-`test.txt`. The patches must be self-contained: if they use `future-chaos`
-instrumentation, they should also add the optional dependency to `Cargo.toml`.
+`test.txt`. The benchmark runner first scaffolds the broken and fixed
+worktrees (wiring `future-chaos` as an optional dependency), then applies the
+agent's patches and runs the test commands. Agent patches therefore only
+need to add the instrumentation and the oracle test, not the Cargo
+configuration changes.
+
 Evaluate it with:
 
 ```sh
 ./benchmarks/bb8/run.sh --agent-test /tmp/agent-bb8 --runs 10
 ```
-
-The runner applies the agent's patches to clean worktrees (not to scaffolded
-ones), so the patches must include any dependency changes they need. The
-`--scaffold` mode is only a convenience for manual exploration.
 
 Record the results in `benchmarks/RESULTS.md` using the existing format:
 suite, broken/fixed revisions, policy or deterministic label, runs, failures
