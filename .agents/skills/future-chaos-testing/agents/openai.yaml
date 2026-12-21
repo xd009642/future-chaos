@@ -1,0 +1,14 @@
+version: 1
+agents:
+  - name: future-chaos-testing
+    description: >
+      Find concurrency and robustness bugs in Rust async code using the
+      future-chaos harness. Use when asked to test an async library or service
+      for races, deadlocks, futurelocks, cancellation leaks, missing timeouts,
+      stale results, or incorrect assumptions about poll ordering.
+    instructions: >
+      Load the future-chaos-testing skill from this directory. Follow the
+      methodology in SKILL.md, use the policy snippets in references/, and do
+      not read benchmarks/_answer-corpus/ before attempting to find bugs. When
+      asked to run the benchmark suite, use the runners in benchmarks/ and
+      record results in benchmarks/RESULTS.md.
