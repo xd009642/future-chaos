@@ -44,6 +44,8 @@ impl<T: Future, P: Policy + Unpin> Future for ChaosFuture<T, P> {
     }
 }
 
+/// When creating a (`MergedPolicy`)[future_chaos::MergedPolicy] specify the algorithm used to
+/// combine the policies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Strategy {
     /// Run policies in order, resuming at the child that returned pending.
@@ -62,6 +64,7 @@ pub enum Strategy {
 // Correlated failures - make groups of futures slow together
 // Completion-order variation (trying to shift the time between things)
 
+/// A policy is an approach to apply "chaos" to the given future.
 pub trait Policy {
     /// Before choosing to poll the future decide if we're ready for the future to poll or if we'll
     /// without the poll.
@@ -69,8 +72,10 @@ pub trait Policy {
         Poll::Ready(())
     }
 
+    /// Actions to be applied after polling the future
     fn after_poll(&mut self) {}
 
+    /// Actions to apply after the future has returned `Poll::Pending`
     fn after_pending(&mut self, _cx: &mut Context<'_>) {}
 
     /// After the future has completed deciding if we're ready to return the future or not.
@@ -80,6 +85,7 @@ pub trait Policy {
 }
 
 pin_project! {
+    /// Wrapper around a future which applies some amount of chaos to the future when polling.
     pub struct Chaos<Fut: Future, Policy> {
         #[pin]
         inner: Fut,
