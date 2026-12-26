@@ -11,6 +11,7 @@ use std::time::Duration;
 #[cfg(feature = "attributes")]
 pub use future_chaos_macros::chaos;
 
+/// Extension trait to make it easier to attach chaos policies to futures.
 pub trait ChaosInstrument<P>: Sized + Future {
     fn chaos(self, policy: P) -> ChaosFuture<Self, P> {
         ChaosFuture {
@@ -391,6 +392,7 @@ pub struct SpuriousPolls {
 }
 
 impl SpuriousPolls {
+    /// Create a new policy which triggers `budget` spurious polls.
     pub fn new(budget: usize) -> Self {
         Self { remaining: budget }
     }
