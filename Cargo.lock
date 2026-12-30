@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "future-chaos"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "derive_builder",
  "future-chaos-macros",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "future-chaos-macros"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
