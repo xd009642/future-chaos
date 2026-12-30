@@ -7,6 +7,12 @@ boundary — a fake store, a wrapper, or a `tokio::select!` branch. Don't discar
 an issue just because it needs a small amount of scaffolding outside the raw
 poll loop.
 
+**Reachability first.** A policy only perturbs a future that is polled. If the
+failing branch needs a rare state (full channel, exhausted pool, cold cache,
+stalled peer), force it and prove you hit it before trusting a pass. See
+[`reachability-and-forcing.md`](reachability-and-forcing.md). Classes A–J below
+name the anchor point; the forcing technique is often the harder half.
+
 ## A. Dead lease / stale token
 
 **Symptom.** A caller receives a lease, guard, token, or timestamp that was
@@ -246,6 +252,38 @@ wake intended for the cancelled future is consumed and lost.
 
 **Ecosystem example.** A dropped blocked channel waiter consumes a notification
 that a later waiter never receives.
+
+## J. Notification delivered before the waiter registers
+
+**Symptom.** A waiter parks "just after" a notification and never wakes, even
+though the resource it waits on is free. A single later action (a maintenance
+run, another operation) releases it, or nothing does.
+
+**Why it happens.** The waiter does a final `try_send`/`try_lock`, fails, and
+only *then* registers a listener. `Event::notify` wakes only already-registered
+listeners, so a notification sent in the gap is lost. With a bounded queue this
+is easiest when the resource stays full across the retry budget.
+
+**Anchor points.**
+- The gap between a failed `try_send`/`try_lock`/`try_recv` and the
+  `event.listen()`/`Notify::notified()` registration.
+- Maintenance/notifier code that runs `notify(n)` after draining a queue.
+
+**Instrument.**
+- `DelayedFuture` on the registration await, to widen the gap.
+- `ExtraYields` on the same await if the gap is short.
+
+**Oracle assertion.**
+- After a burst that fills the queue and then goes quiet, every writer/waiter
+  completes; `run_pending_tasks()`-style calls release any parked task.
+- The `.await` that registers is actually reached (counter); if it is not,
+  force the queue full first — the policy alone cannot help.
+
+**Ecosystem example.** moka `future::Cache`: `schedule_write_op` registers its
+ready-event listener after the last failed `try_send`, so a maintenance run that
+drains and notifies in the gap is lost. Unlike class I this is not a *cancelled*
+waiter; the waiter is alive and simply missed the wake. Reproducing it needs the
+write-op channel to stay full (a forcing problem, not a policy problem).
 
 ## Out of scope
 

@@ -11,7 +11,7 @@ compatibility: >
   unwinding (CanPanic) or a multi-thread runtime/executor (BlockingFuture).
 metadata:
   author: future-chaos contributors
-  version: "0.1.0"
+  version: "0.2.0"
 ---
 
 # Async chaos hunt with future-chaos
@@ -33,17 +33,41 @@ with an executor such as Tokio, `async-std`, or the `futures` crate.
    - `tokio::select!` / `join!` branches borrowed across arms
    - channel `send`/`recv` followed by other awaits
    - background tasks whose handles are awaited after client calls
+   - bounded resources (pools, `buffer(n)` channels, semaphores) and
+     single-flight/`OnceCell` init
    - cancellation-safety claims, lease/timeout validity checks, retry loops
-3. **Add future-chaos.** Add the crate as a dev-dependency gated by a feature.
-4. **Instrument strategically.** Wrap one function at a time, then narrow to a
-   single await point if the first pass is too noisy.
-5. **Write an oracle test.** The test must assert a caller-visible property
+   - hand-written `poll_fn`/`impl Future` state machines, and sibling
+     implementations (sync vs `future`, thread vs task) that can diverge
+3. **Confirm reachability, then force the precondition.** A policy only
+   perturbs a future that is *polled*; the failing branch usually needs a rare
+   state (channel full, pool exhausted, cache cold, peer stalled). Name the
+   precondition, force it, and prove you hit it (a counter/log at the await).
+   See `references/reachability-and-forcing.md`. If you cannot force it, the
+   campaign will probably end in a negative.
+4. **Add future-chaos.** Add the crate as a dev-dependency gated by a feature.
+5. **Instrument strategically.** Wrap one function at a time, then narrow to a
+   single await point if the first pass is too noisy. Reach internal awaits by
+   instrumenting the dependency itself, not just the call site (see
+   `references/dependency-instrumentation.md`).
+6. **Control time for deadline bugs.** For timers, leases and timeouts, use a
+   paused clock or an injected fake clock; poll perturbation alone cannot make
+   time pass. See `references/time-control.md`.
+7. **Write an oracle test.** The test must assert a caller-visible property
    (deadline respected, progress made, resource released, value still valid),
    not merely finish without panicking.
-6. **Compare with and without chaos.** A bug is convincing when the test fails
+8. **Compare with and without chaos.** A bug is convincing when the test fails
    reliably with the policy and passes without it.
-7. **Minimize and report.** Strip the failing case to the smallest seed,
-   policy, and sequence of events. Keep the failing test as a regression.
+9. **Measure the hit rate.** Run the oracle many times and record how often it
+   fails with the policy and how often without. Report the rate; only call it a
+   chaos find if the failure is conditional on the policy.
+10. **Minimize and report.** Strip the failing case to the smallest seed,
+    policy, and sequence of events. Keep the failing test as a regression.
+
+> **Reachability is the whole game.** Most missed targets are not bad oracles;
+> they are paths that were never executed. Confirm the await is hit before
+> trusting a pass, and prefer forcing the precondition over running longer.
+> Some bugs are deterministic — record those normally and do not dress them up
+> as chaos finds.
 
 ## Add future-chaos to the target crate
 
@@ -86,6 +110,11 @@ some_future.chaos(ExtraYields::default()).await;
 | Lock, permit, or connection held across an await; futurelock | `DelayedFuture` with a short random delay | Gives other tasks time to queue behind the held resource while the holder is parked. |
 | Cancellation drops a future that already reserved state | `StallAfterPolls` with a small budget | Simulates cancellation partway through an operation by stalling after the reserve step. |
 | Missing timeout on an indefinite wait | `NeverPoll` | Verifies that every open-ended await has an outer deadline and that the caller degrades gracefully. |
+| Bug only after repeated `Poll::Pending` ("no progress" budgets, re-init) | `SpuriousPolls` | Re-polls a pending future beyond what a real executor would, exposing budgets, poisoned codecs, or repeated side effects. |
+| Rare precondition blocks the branch | any policy **plus a forcing technique** | The policy perturbs the await; the forcing technique makes the branch reachable (full channel, exhausted pool, stalled peer). See `references/reachability-and-forcing.md`. |
+| Error handling / retry classification (bug class H) | `FailAtPoll` / `InjectError` via `chaos_result` | Injects an error into a `Result` future on the Nth poll or with probability, modeling a failed or retried attempt while the caller cannot tell if it applied. |
+| Need an exact interleaving / pause point | `Gate` (+ `GateHandle`) | Parks the future until the test opens the gate, so a competing task runs at exactly the right moment instead of a random delay. |
+| Deterministic yield at a chosen poll | `StallAtPoll(N)` | Yields once on the Nth poll; unlike `ExtraYields` (first poll) and `StallAfterPolls` (random, then permanent). |
 | Stale result used after a delayed return | `WithholdResult` | Keeps the completed output while the caller retries or proceeds, revealing duplicate side effects. |
 | Panic cleanup, task supervision, poisoned locks | `CanPanic` | Forces unwinding at poll boundaries to check cleanup. |
 | Combinations of the above | `MergedPolicy` with `Strategy::SelectRandom` | Varies the perturbation across calls and polls. |
@@ -155,6 +184,18 @@ If the first instrumented function is too noisy:
 4. Add logging or state snapshots at each await so the failing interleaving is
    visible.
 
+## Combining strategies
+
+- **Chaos + property-based testing.** Generate operation sequences with
+  `hegel`/`proptest`, run each under a policy, and shrink a failing sequence.
+  This explores *what* happens as well as *when*. See
+  `references/pbt-and-chaos.md`.
+- **Futurelock scan.** The `lock().await`-across-an-await shape is static and
+  cheap to find. See `references/futurelock-scan.md`.
+- **Target selection.** Rank work by hand-written poll state machines, sibling
+  implementations, bounded resources, and coverage/mutation gaps. See
+  `references/target-selection.md`.
+
 ## Avoid false positives
 
 - Do not treat an injected panic or timeout as the bug; assert on the
@@ -178,6 +219,19 @@ Include:
 4. A minimal reproducer that can be run with `cargo test --features future-chaos`.
 5. An assessment of severity: hang, incorrect result, leaked resource, or safety
    concern.
+
+## Reference index
+
+| File | Contents |
+| --- | --- |
+| `references/bug-classes.md` | Bug classes mapped to anchor points and oracles. |
+| `references/policy-transitions.md` | Copy-pasteable policy snippets. |
+| `references/reachability-and-forcing.md` | Confirming the await is hit and forcing rare preconditions. |
+| `references/dependency-instrumentation.md` | Instrumenting a dependency's internal awaits (vendor + feature). |
+| `references/time-control.md` | Paused/tokio clocks, injected clocks, deadline tests. |
+| `references/pbt-and-chaos.md` | Property-based generation plus chaos policies. |
+| `references/futurelock-scan.md` | Static and dynamic futurelock scan. |
+| `references/target-selection.md` | Signals and tooling for picking high-yield targets. |
 
 ## Running the project's benchmark suite
 

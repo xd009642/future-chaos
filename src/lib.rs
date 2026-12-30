@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 use derive_builder::Builder;
 use futures::future::FusedFuture;
 use pin_project_lite::pin_project;
@@ -5,14 +6,22 @@ use rand::seq::IndexedMutRandom;
 use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
-use std::task::{Context, Poll, ready};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
+/// Attribute macro that wraps every `.await` (and recognized
+/// `select!`/`join!` branch) in an async function with the given chaos policy.
+/// Requires the `attributes` feature, which is enabled by default.
 #[cfg(feature = "attributes")]
 pub use future_chaos_macros::chaos;
 
-/// Extension trait to make it easier to attach chaos policies to futures.
+/// Extension trait to make it easier to attach chaos policies to futures. This trait acts as a
+/// wrapper around a future and as such inherits the inner futures `Self::Output`.
 pub trait ChaosInstrument<P>: Sized + Future {
+    /// Wrap this future so `policy` perturbs its polls, returning a
+    /// [`ChaosFuture`]. Consumes both the future and the policy.
     fn chaos(self, policy: P) -> ChaosFuture<Self, P> {
         ChaosFuture {
             inner: Chaos::new(self, policy),
@@ -23,6 +32,9 @@ pub trait ChaosInstrument<P>: Sized + Future {
 impl<T: Sized + Future, P> ChaosInstrument<P> for T {}
 
 pin_project! {
+    /// The future returned by [`ChaosInstrument::chaos`]. It owns the
+    /// wrapped future and its [`Policy`] and implements [`Future`] and
+    /// [`futures::future::FusedFuture`].
     #[must_use = "futures do nothing unless you `.await` or poll them"]
     pub struct ChaosFuture<T: Future, P> {
         #[pin]
@@ -44,30 +56,63 @@ impl<T: Future, P: Policy + Unpin> Future for ChaosFuture<T, P> {
     }
 }
 
-/// When creating a (`MergedPolicy`)[future_chaos::MergedPolicy] specify the algorithm used to
+/// When creating a `[MergedPolicy]` specify the algorithm used to
 /// combine the policies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Strategy {
     /// Run policies in order, resuming at the child that returned pending.
+    /// When one returns pending yield and then at the next poll resume from that policy.
     Combine,
-    /// Select a random policy to run
+    /// Select a random policy to take effect on each poll. 
     SelectRandom,
 }
 
-// Cancellation at different stages (drop the future at a random wake point) (this only makes sense
-// for futures that might be cancelled... hmm needs more thought)
-// Extra yields (more Poll::Pending)
-// Delayed completion (after Poll::Ready delay delivering the Ready higher up)
-// Permanent Stalls (never Ready)
-// Wakeup Pertburbation - extra wakeups, batch wakeups together
-// Injecting errors to Future<Output=Result<T, E>>
-// Correlated failures - make groups of futures slow together
-// Completion-order variation (trying to shift the time between things)
-
 /// A policy is an approach to apply "chaos" to the given future.
+///
+/// # Poll protocol
+///
+/// We can see how the methods of this trait are called when the `[ChaosFuture]` wrapper is
+/// called in the diagram below:
+///
+/// ```text
+/// poll()
+///  |
+///  +-- output withheld? --yes--> after_ready(cx)
+///  |                              |
+///  |                              +-- Ready --> return Ready(value)
+///  |                              +-- Pending -> return Pending
+///  |
+///  +-- no --> before_poll(cx)
+///               |
+///               +-- Pending -------------------------------> return Pending
+///               |                                          (inner not polled)
+///               +-- Ready --> inner.poll(cx)
+///                               |
+///                     +---------+---------+
+///                     |                   |
+///                  Pending              Ready
+///                     |                   |
+///               after_pending(cx)         |
+///                     |                   |
+///                     +---------+---------+
+///                               |
+///                          after_poll()
+///                               |
+///                     +---------+---------+
+///               inner Pending       inner Ready
+///                     |                   |
+///                     v                   v
+///               return Pending     after_ready(cx)
+///                                      |
+///                            +---------+---------+
+///                         Ready               Pending
+///                            |                   |
+///                            v                   v
+///                  return Ready(value)    store value; return Pending
+/// ```
 pub trait Policy {
     /// Before choosing to poll the future decide if we're ready for the future to poll or if we'll
-    /// without the poll.
+    /// yield without polling.
     fn before_poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         Poll::Ready(())
     }
@@ -75,10 +120,13 @@ pub trait Policy {
     /// Actions to be applied after polling the future
     fn after_poll(&mut self) {}
 
-    /// Actions to apply after the future has returned `Poll::Pending`
+    /// Actions to apply after the future has returned `Poll::Pending`, can be used to schedule
+    /// the next poll.
     fn after_pending(&mut self, _cx: &mut Context<'_>) {}
 
-    /// After the future has completed deciding if we're ready to return the future or not.
+    /// After the future has completed decide if we're ready to return the future or not. The
+    /// wrapper type will store the value while we return `Poll::Pending` until we're ready to
+    /// yield.
     fn after_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         Poll::Ready(())
     }
@@ -86,6 +134,7 @@ pub trait Policy {
 
 pin_project! {
     /// Wrapper around a future which applies some amount of chaos to the future when polling.
+    /// This can be built using the `#[chaos]` attribute and [`ChaosInstrument::chaos`].
     pub struct Chaos<Fut: Future, Policy> {
         #[pin]
         inner: Fut,
@@ -96,6 +145,8 @@ pin_project! {
 }
 
 impl<F: Future, P> Chaos<F, P> {
+    /// Wrap `future` with `policy`. Prefer [`ChaosInstrument::chaos`] or
+    /// the `#[chaos]` attribute over calling this directly.
     #[must_use = "futures do nothing unless you `.await` or poll them"]
     pub fn new(future: F, policy: P) -> Self {
         Self {
@@ -154,10 +205,15 @@ impl<F: Future, P: Policy + Unpin> Future for Chaos<F, P> {
     }
 }
 
+/// A [`Policy`] that combines several child policies using a
+/// [`Strategy`]. Constructed with [`MergedPolicyBuilder`].
 #[derive(Builder)]
 #[builder(pattern = "owned")]
 pub struct MergedPolicy {
+    /// Child policies to combine. Should be non-empty when using
+    /// [`Strategy::SelectRandom`].
     policies: Vec<Box<dyn Policy + Send>>,
+    /// How the child policies are combined.
     strategy: Strategy,
     #[builder(setter(skip))]
     selected_policy: Option<usize>,
@@ -251,6 +307,9 @@ impl Policy for MergedPolicy {
 /// things like cooperative scheduling to kick in earlier. However, in cases where it's assumed
 /// that the result is ready after the first poll this could reveal errors (including cases like
 /// future lock).
+///
+/// As this polls once per poll, if your future doesn't poll but is instantly called and returns
+/// a value it won't trigger.
 #[derive(Default)]
 pub struct ExtraYields {
     yielded: bool,
@@ -278,10 +337,14 @@ fn validate_range<T: Ord>(field: &str, range: Option<&Range<T>>) -> Result<(), S
     Ok(())
 }
 
+/// A [`Policy`] that blocks the current thread for a random duration
+/// before each poll. Built with [`BlockingFutureBuilder`]. Not suitable for a
+/// single-threaded executor that must stay responsive.
 #[derive(Clone, Builder)]
 #[builder(build_fn(validate = "Self::validate"))]
 pub struct BlockingFuture {
-    /// The range of blocking durations must be nonempty (`start < end`).
+    /// The range of blocking durations must be nonempty (`start < end`). This is sampled
+    /// on every poll and empty ranges are rejected.
     block: Range<Duration>,
 }
 
@@ -299,6 +362,8 @@ impl Policy for BlockingFuture {
     }
 }
 
+/// A [`Policy`] that never polls the wrapped future, so it stays
+/// `Pending` forever. Use it to check that a caller applies an outer deadline.
 #[derive(Clone)]
 pub struct NeverPoll;
 
@@ -308,6 +373,9 @@ impl Policy for NeverPoll {
     }
 }
 
+/// A [`Policy`] that polls the inner future for a random number of
+/// successful polls, then returns `Pending` forever. Built with
+/// [`StallAfterPollsBuilder`].
 #[derive(Clone, Builder)]
 #[builder(build_fn(validate = "Self::validate"))]
 pub struct StallAfterPolls {
@@ -351,8 +419,11 @@ impl Policy for WithholdResult {
     }
 }
 
+/// A [`Policy`] that panics with probability `probability` before a poll.
+/// Built with [`CanPanicBuilder`]. Requires unwinding to be enabled.
 #[derive(Clone, Builder)]
 pub struct CanPanic {
+    /// Probability in `[0, 1]` that a given poll panics.
     probability: f32,
 }
 
@@ -365,10 +436,14 @@ impl Policy for CanPanic {
     }
 }
 
+/// A [`Policy`] that delays the first poll of the inner future by a random
+/// duration, then polls normally. Built with [`DelayedFutureBuilder`]. Uses a
+/// real timer (`futures-timer`), not Tokio's paused clock.
 #[derive(Builder)]
 #[builder(build_fn(validate = "Self::validate"))]
 pub struct DelayedFuture {
-    /// The range of delays must be nonempty (`start < end`).
+    /// The range of delays must be nonempty (`start < end`). Uses a real timer so
+    /// doesn't yet respond to `tokio::time::pause` as might be expected.
     delay: Range<Duration>,
     #[builder(setter(skip))]
     sleep: Option<futures_timer::Delay>,
@@ -392,14 +467,19 @@ impl Policy for DelayedFuture {
     }
 }
 
-/// Causes the future to wake after so many pending calls.
+/// Causes the future to wake after `budget` pending calls.
 pub struct SpuriousPolls {
     remaining: usize,
 }
 
 impl SpuriousPolls {
-    /// Create a new policy which triggers `budget` spurious polls.
+    /// Create a new policy which triggers `budget` spurious polls. 
+    ///
+    ///# Panics 
+    ///
+    /// Panics if budget is 0.
     pub fn new(budget: usize) -> Self {
+        assert!(budget > 0, "Buget should be >0");
         Self { remaining: budget }
     }
 }
@@ -409,6 +489,266 @@ impl Policy for SpuriousPolls {
         if self.remaining > 0 {
             self.remaining -= 1;
             cx.waker().wake_by_ref();
+        }
+    }
+}
+
+/// Deterministically yields exactly once, on the `at`-th poll of the
+/// wrapped future (1-indexed).
+///
+/// Unlike [`ExtraYields`] (which yields on the first poll) and
+/// [`StallAfterPolls`] (a random number of successful polls, then a permanent
+/// stall), this pauses one chosen poll and then proceeds. Use it to widen a
+/// specific window deterministically without a random delay.
+#[derive(Clone)]
+pub struct StallAtPoll {
+    at: usize,
+    polls: usize,
+}
+
+impl StallAtPoll {
+    /// Yield once on the `at`-th poll. `at == 1` is equivalent to
+    /// [`ExtraYields`].
+    pub fn new(at: usize) -> Self {
+        Self { at, polls: 0 }
+    }
+}
+
+impl Policy for StallAtPoll {
+    fn before_poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.polls += 1;
+        if self.polls == self.at {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    }
+}
+
+/// A policy for injecting an error into a `Future<Output = Result<T, E>>`.
+///
+/// This is separate from [`Policy`] because it changes the future's *output*,
+/// which the poll-perturbation policies cannot do. Use it with
+/// [`ChaosResultFuture`] or the [`ChaosResult`] extension trait.
+///
+/// This models the error-classification bug class: an operation that fails, or
+/// whose wrapped library retried and failed, while the caller cannot tell which
+/// attempt (if any) applied.
+pub trait ErrorPolicy {
+    /// Called before each poll. Return `true` to replace the future's
+    /// output with the injected error instead of polling the inner future.
+    fn inject(&mut self, cx: &mut Context<'_>) -> bool;
+}
+
+/// An [`ErrorPolicy`] that injects the error on the `at`-th poll
+/// (1-indexed), once.
+#[derive(Clone)]
+pub struct FailAtPoll {
+    at: usize,
+    polls: usize,
+}
+
+impl FailAtPoll {
+    /// Fail on the `n`-th poll (1-indexed). `n == 1` fails before the inner
+    /// future is first polled.
+    pub fn new(n: usize) -> Self {
+        Self { at: n, polls: 0 }
+    }
+}
+
+impl ErrorPolicy for FailAtPoll {
+    fn inject(&mut self, _cx: &mut Context<'_>) -> bool {
+        self.polls += 1;
+        self.polls == self.at
+    }
+}
+
+/// An [`ErrorPolicy`] that injects the error with probability
+/// `probability` on each poll, at most once. Built with [`InjectErrorBuilder`]
+/// or [`InjectError::new`].
+#[derive(Clone, Builder)]
+#[builder(pattern = "owned")]
+pub struct InjectError {
+    /// Probability in `[0, 1]` of injecting the error on a given poll.
+    probability: f64,
+    #[builder(setter(skip))]
+    injected: bool,
+}
+
+impl InjectError {
+    /// Inject the error with the given per-poll probability.
+    ///
+    /// # Panics
+    ///
+    /// Panics if probability is not within the 0..=1.0 range
+    pub fn new(probability: f64) -> Self {
+        assert!((0.0..=1.0).contains(&probability));
+        Self { probability, injected: false }
+    }
+}
+
+impl ErrorPolicy for InjectError {
+    fn inject(&mut self, _cx: &mut Context<'_>) -> bool {
+        if !self.injected && rand::random::<f64>() < self.probability {
+            self.injected = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pin_project! {
+    /// Wraps a `Future<Output = Result<T, E>>` so that an [`ErrorPolicy`]
+    /// can replace its result with an injected error. Prefer the
+    /// [`ChaosResult`] extension trait.
+    #[must_use = "futures do nothing unless you `.await` or poll them"]
+    pub struct ChaosResultFuture<F, P, E> {
+        #[pin]
+        inner: F,
+        policy: P,
+        error: Option<E>,
+        done: bool,
+    }
+}
+
+impl<F, P, E> ChaosResultFuture<F, P, E> {
+    /// Wrap a `Result`-returning future with an error policy and the error
+    /// to inject.
+    pub fn new(inner: F, policy: P, error: E) -> Self {
+        Self {
+            inner,
+            policy,
+            error: Some(error),
+            done: false,
+        }
+    }
+}
+
+impl<F, T, E, P> Future for ChaosResultFuture<F, P, E>
+where
+    F: Future<Output = Result<T, E>>,
+    P: ErrorPolicy + Unpin,
+{
+    type Output = Result<T, E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        debug_assert!(!*this.done, "ChaosResultFuture polled after completion");
+        if this.policy.inject(cx) {
+            *this.done = true;
+            return Poll::Ready(Err(this.error.take().expect("injected error available")));
+        }
+        let res = this.inner.poll(cx);
+        if res.is_ready() {
+            *this.done = true;
+        }
+        res
+    }
+}
+
+/// Extension trait to inject an error into a `Result`-returning future
+/// without naming [`ChaosResultFuture`].
+///
+/// ```
+/// use future_chaos::{ChaosResult, FailAtPoll};
+///
+/// # futures::executor::block_on(async {
+/// let res = async { Ok::<_, &str>(1) }
+///     .chaos_result(FailAtPoll::new(1), "injected")
+///     .await;
+/// assert_eq!(res, Err("injected"));
+/// # });
+/// ```
+pub trait ChaosResult<T, E, P>: Future<Output = Result<T, E>> + Sized {
+    /// Wrap this future so `policy` can replace its output with the
+    /// injected `error`.
+    fn chaos_result(self, policy: P, error: E) -> ChaosResultFuture<Self, P, E> {
+        ChaosResultFuture::new(self, policy, error)
+    }
+}
+
+impl<T, E, P, F> ChaosResult<T, E, P> for F where F: Future<Output = Result<T, E>> {}
+
+/// Control handle for a [`Gate`]. Cheap to clone; every clone shares the
+/// same state, so a test can open a gate that lives inside a future it no
+/// longer owns.
+#[derive(Clone, Default)]
+pub struct GateHandle {
+    open: Arc<AtomicBool>,
+    parks: Arc<AtomicUsize>,
+    wakers: Arc<Mutex<Vec<Waker>>>,
+}
+
+impl GateHandle {
+    /// Create a closed handle. [`Gate::new`] also returns one.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Open the gate and wake every future parked on it.
+    pub fn open(&self) {
+        self.open.store(true, Ordering::SeqCst);
+        let wakers = std::mem::take(&mut *self.wakers.lock().expect("gate waker mutex"));
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// Close the gate again, so subsequent polls park.
+    pub fn close(&self) {
+        self.open.store(false, Ordering::SeqCst);
+    }
+
+    /// Number of times a future has parked on this gate (monotonic).
+    /// Useful for a test to wait until the interleaving it wants has been
+    /// reached.
+    pub fn parks(&self) -> usize {
+        self.parks.load(Ordering::SeqCst)
+    }
+}
+
+/// A [`Policy`] that parks the wrapped future until its [`GateHandle`] is
+/// opened, giving a test exact control over when an await proceeds instead of a
+/// random delay. Combine with a second task that exercises the resource the
+/// parked future holds.
+#[derive(Clone)]
+pub struct Gate {
+    handle: GateHandle,
+}
+
+impl Gate {
+    /// Create a closed gate and its control handle. 
+    pub fn new() -> (Gate, GateHandle) {
+        let handle = GateHandle::new();
+        (Gate { handle: handle.clone() }, handle)
+    }
+
+    /// Build a gate that shares an existing handle, so several call sites
+    /// or a test and the instrumented code can control one gate.
+    pub fn with_handle(handle: GateHandle) -> Self {
+        Self { handle }
+    }
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self::new().0
+    }
+}
+
+impl Policy for Gate {
+    fn before_poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.handle.open.load(Ordering::SeqCst) {
+            Poll::Ready(())
+        } else {
+            self.handle.parks.fetch_add(1, Ordering::SeqCst);
+            let mut wakers = self.handle.wakers.lock().expect("gate waker mutex");
+            if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
+                wakers.push(cx.waker().clone());
+            }
+            Poll::Pending
         }
     }
 }
@@ -696,5 +1036,70 @@ mod tests {
 
             assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(42));
         }
+    }
+
+    #[test]
+    fn stall_at_poll_yields_on_the_chosen_poll() {
+        let polls = Cell::new(0);
+        let inner = std::future::poll_fn(|cx| -> Poll<()> {
+            polls.set(polls.get() + 1);
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        });
+        let mut future = Box::pin(inner.chaos(StallAtPoll::new(2)));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // Poll 1: the inner future is polled.
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(polls.get(), 1);
+        // Poll 2: the policy stalls, so the inner future is not polled.
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(polls.get(), 1);
+        // Poll 3: the policy lets the inner future through again.
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(polls.get(), 2);
+    }
+
+    #[test]
+    fn fail_at_poll_injects_the_error() {
+        let res = futures::executor::block_on(
+            std::future::ready(Ok::<i32, &str>(7)).chaos_result(FailAtPoll::new(1), "boom"),
+        );
+        assert_eq!(res, Err("boom"));
+    }
+
+    #[test]
+    fn fail_at_poll_lets_earlier_polls_through() {
+        let calls = Cell::new(0);
+        let inner = std::future::poll_fn(|cx| {
+            if calls.get() == 0 {
+                calls.set(1);
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok::<i32, &str>(7))
+            }
+        });
+        let res = futures::executor::block_on(inner.chaos_result(FailAtPoll::new(2), "boom"));
+        assert_eq!(res, Err("boom"));
+    }
+
+    #[test]
+    fn inject_error_policy_fires() {
+        let res = futures::executor::block_on(
+            std::future::ready(Ok::<i32, &str>(7)).chaos_result(InjectError::new(1.0), "boom"),
+        );
+        assert_eq!(res, Err("boom"));
+    }
+
+    #[test]
+    fn gate_parks_until_opened() {
+        let (gate, handle) = Gate::new();
+        let mut future = Box::pin(std::future::ready(5).chaos(gate));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        handle.open();
+        assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(5));
     }
 }

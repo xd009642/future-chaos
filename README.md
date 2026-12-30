@@ -1,7 +1,10 @@
 # Future Chaos
 
-Aiming for chaos testing of futures in order to make sure your software is robust to such things.
-Currently, I don't see a way to do this without manually instrumenting every future. 
+Chaos testing of futures in order to make sure your software is robust. This allows your 
+futures to inject a bit of randomness or chaos into their execution such as extra yields,
+lost wakeups, timing delays and more in order to try and trigger failures. Currently, it
+requires instrumentation of your async functions so that the chaos policies can be applied
+to all await points within the future.
 
 
 ```rust
@@ -47,6 +50,7 @@ calls at the callsite i.e.
 
 ```rust 
 use future_chaos::{ChaosInstrument, DelayedFutureBuilder};
+use std::time::Duration;
 
 async fn foo() -> u32 {
     let policy = DelayedFutureBuilder::default()
@@ -54,7 +58,7 @@ async fn foo() -> u32 {
         .build()
         .expect("delay range configured");
 
-    std::future::ready(42).chaos(policy).await;
+    std::future::ready(42).chaos(policy).await
 }
 ```
 

@@ -9,7 +9,6 @@ edition = "2024"
 description = "Chaos testing for Rust futures"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/xd009642/future-chaos"
-homepage = "https://github.com/xd009642/future-chaos"
 documentation = "https://docs.rs/future-chaos"
 readme = "README.md"
 include = ["src/**", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
